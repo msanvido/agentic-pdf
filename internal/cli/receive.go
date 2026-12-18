@@ -15,8 +15,8 @@ import (
 )
 
 // Receive runs a small HTTP server that accepts PDFs printed by the CUPS
-// backend (which runs sandboxed and cannot write to disk) and converts them
-// into agentic PDFs as the logged-in user.
+// backend (which runs sandboxed and cannot write directly to user folders)
+// and converts them into agentic PDFs as the logged-in user.
 //
 //	POST /print   body: PDF bytes   header: X-Job-Id, X-Job-Title
 func Receive(port int, outDir string) error {
@@ -27,6 +27,45 @@ func Receive(port int, outDir string) error {
 		return err
 	}
 
+	mux := NewReceiveHandler(outDir)
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		// Another receiver (or a stale instance) owns the port. Exit cleanly
+		// so a KeepAlive supervisor does not crash-loop us.
+		fmt.Fprintf(os.Stderr, "receiver: %s already in use — another instance is running; exiting\n", addr)
+		os.Exit(0)
+	}
+	fmt.Printf("📥 receiver listening on %s\n   output: %s\n   inbox:  %s\n", addr, outDir, FallbackInboxDir)
+
+	// Poll both the primary fallback inbox and legacy /tmp location.
+	go func() {
+		patterns := []string{
+			filepath.Join(FallbackInboxDir, "agentpdf.*.pdf"),
+			"/tmp/agentpdf.*.pdf",
+		}
+		for {
+			for _, pat := range patterns {
+				matches, _ := filepath.Glob(pat)
+				for _, path := range matches {
+					claimed := path + ".claim"
+					if err := os.Rename(path, claimed); err != nil {
+						continue // another receiver claimed it
+					}
+					processInboxFile(claimed, outDir)
+					os.Remove(claimed)
+				}
+			}
+			time.Sleep(time.Second)
+		}
+	}()
+
+	return http.Serve(ln, mux)
+}
+
+// NewReceiveHandler constructs the HTTP handler for the CUPS receiver.
+func NewReceiveHandler(outDir string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/print", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -43,7 +82,7 @@ func Receive(port int, outDir string) error {
 			title = "Untitled"
 		}
 		// Diagnose payloads that are not PDFs (PostScript, text, …) instead
-		// of failing blindly — visible in /tmp/agentic-pdf-receive.log.
+		// of failing blindly.
 		if len(body) < 5 || string(body[:4]) != "%PDF" {
 			preview := body
 			if len(preview) > 60 {
@@ -63,44 +102,15 @@ func Receive(port int, outDir string) error {
 		}
 		fmt.Fprintf(os.Stderr, "✅ printed → %s\n", out)
 		notifyUser("Agentic PDF ready", filepath.Base(out))
-		w.Write([]byte("READY"))
+		_, _ = w.Write([]byte("READY"))
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("ok"))
 	})
-
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		// Another receiver (or a stale instance) owns the port. Exit cleanly
-		// so a KeepAlive supervisor does not crash-loop us.
-		fmt.Fprintf(os.Stderr, "receiver: %s already in use — another instance is running; exiting\n", addr)
-		os.Exit(0)
-	}
-	fmt.Printf("📥 receiver listening on %s\n   output: %s\n   inbox:  /tmp/agentic-pdf-inbox\n", addr, outDir)
-
-	// Poll the CUPS-backend inbox: the sandboxed backend drops spooled PDFs
-	// as /tmp/agentpdf.<jobid>.<title>.XXXXXX.pdf (mktemp-style creation is
-	// the only write primitive the sandbox allows; network is denied).
-	go func() {
-		for {
-			matches, _ := filepath.Glob("/tmp/agentpdf.*.pdf")
-			for _, path := range matches {
-				claimed := path + ".claim"
-				if err := os.Rename(path, claimed); err != nil {
-					continue // another receiver claimed it
-				}
-				processInboxFile(claimed, outDir)
-				os.Remove(claimed)
-			}
-			time.Sleep(time.Second)
-		}
-	}()
-
-	return http.Serve(ln, mux)
+	return mux
 }
 
-// processInboxFile converts one spooled PDF; returns true when handled.
+// processInboxFile converts one spooled PDF from the fallback inbox.
 // Title is embedded in the filename: agentpdf.<jobid>.<title>.<rand>.pdf
 func processInboxFile(path, outDir string) {
 	data, err := os.ReadFile(path)
@@ -109,46 +119,17 @@ func processInboxFile(path, outDir string) {
 	}
 	base := filepath.Base(path)
 	title := ""
-	// agentpdf.<jobid>.<title...>.<6-10 rand>.pdf
-	// claimed files carry an extra ".claim" suffix; drop it plus ".pdf",
-	// leaving agentpdf.<jobid>.<title...>.<rand>
 	rest := strings.TrimSuffix(strings.TrimSuffix(base, ".claim"), ".pdf")
 	rest = strings.TrimPrefix(rest, "agentpdf.")
 	parts := strings.Split(rest, ".")
 	if len(parts) >= 3 {
 		title = strings.Join(parts[1:len(parts)-1], ".") // drop jobid + rand
 	}
-	title = strings.TrimSpace(title)
+	title = sanitizeFilename(title)
 
-	pages, err := core.ExtractPages(data)
+	out, err := receiveConvert(data, outDir, title)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "⚠️  %s: %v\n", filepath.Base(path), err)
-		return
-	}
-	if title == "" {
-		if info, ierr := core.ReadPDFInfo(data); ierr == nil && info.Title != "" {
-			title = info.Title
-		}
-	}
-	if title == "" {
-		title = "Printed document"
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "⚠️  %s: %v\n", filepath.Base(path), err)
-		return
-	}
-	result, err := core.InjectAgentLayer(data, pages, title, "", "", "", "", true)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "⚠️  %s: %v\n", filepath.Base(path), err)
-		return
-	}
-	name := fmt.Sprintf("%s (printed).pdf", title)
-	out := filepath.Join(outDir, name)
-	tmp := out + ".part"
-	if err := os.WriteFile(tmp, result, 0o644); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, out); err != nil {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "✅ printed → %s\n", out)
@@ -159,16 +140,28 @@ var spacesRE = regexp.MustCompile(`\s+`)
 var invalidRE = regexp.MustCompile(`[/\\:*?"<>|]`)
 
 func receiveConvert(pdfBytes []byte, outDir, title string) (string, error) {
-	pages, err := core.ExtractPages(pdfBytes)
+	var author string
+	if info, ierr := core.ReadPDFInfo(pdfBytes); ierr == nil && info != nil {
+		if title == "" || title == "Untitled" {
+			if info.Title != "" {
+				title = sanitizeFilename(info.Title)
+			}
+		}
+		author = info.Author
+	}
+	if title == "" {
+		title = "Printed document"
+	}
+
+	pages, err := core.ExtractPagesAuto("", pdfBytes)
 	if err != nil {
 		return "", fmt.Errorf("extracting text: %w", err)
 	}
-	result, err := core.InjectAgentLayer(pdfBytes, pages, title, "", "", "", "", true)
+	result, err := core.InjectAgentLayer(pdfBytes, pages, title, author, "", "", "", true)
 	if err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("%s (printed).pdf", title)
-	out := filepath.Join(outDir, name)
+	out := uniqueOutputPath(outDir, title+" (printed)", ".pdf")
 	tmp := out + ".part"
 	if err := os.WriteFile(tmp, result, 0o644); err != nil {
 		return "", err
@@ -181,6 +174,8 @@ func receiveConvert(pdfBytes []byte, outDir, title string) (string, error) {
 
 func sanitizeFilename(s string) string {
 	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "..", "_")
 	s = spacesRE.ReplaceAllString(s, " ")
-	return invalidRE.ReplaceAllString(s, "_")
+	s = invalidRE.ReplaceAllString(s, "_")
+	return strings.Trim(s, ". ")
 }

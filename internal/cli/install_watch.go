@@ -107,11 +107,20 @@ func installWatchMac(exe, spool, outDir string) error {
     <key>StandardErrorPath</key><string>%s/.watch.log</string>
 </dict>
 </plist>
-`, macPlistLabel, exe, spool, spool, outDir)
-	tmp := "/tmp/agentic-pdf-watch.plist"
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+`, macPlistLabel, exe, spool, outDir, outDir)
+	tmpFile, err := os.CreateTemp("", "agentic-pdf-watch-*.plist")
+	if err != nil {
 		return err
 	}
+	tmp := tmpFile.Name()
+	defer os.Remove(tmp)
+	if _, err := tmpFile.WriteString(content); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	tmpFile.Close()
+	_ = os.Chmod(tmp, 0o644)
+
 	owner := os.Getenv("SUDO_USER")
 	if owner == "" || owner == "root" {
 		owner = os.Getenv("USER")

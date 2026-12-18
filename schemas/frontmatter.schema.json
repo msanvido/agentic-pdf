@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agenticpdf.org/schemas/1.2/frontmatter.schema.json",
+  "title": "Agentic PDF agent.md Frontmatter",
+  "description": "YAML frontmatter schema for the agent.md attachment in Agentic PDF v1.2 documents.",
+  "type": "object",
+  "required": [
+    "title",
+    "description",
+    "doc_version",
+    "last_updated",
+    "generator"
+  ],
+  "properties": {
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable document title matching the H1 heading."
+    },
+    "author": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Author(s) of the document, carried over from source metadata when available."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 50,
+      "description": "Concise summary of the document (>= 50 characters)."
+    },
+    "doc_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Version identifier of this document (not of the Agentic PDF specification)."
+    },
+    "last_updated": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 / RFC 3339 timestamp of the document's last modification."
+    },
+    "generator": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Tool name and spec/tool version, e.g. agentic-pdf/1.2."
+    },
+    "canonical": {
+      "type": "string",
+      "format": "uri",
+      "description": "Public authoritative URI for deduplication; MUST NOT leak local file:// paths by default."
+    },
+    "source_pages": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Number of pages in the visual PDF layer."
+    },
+    "source_mode": {
+      "type": "string",
+      "enum": ["born-digital", "extracted", "authored"],
+      "description": "How the mirror was produced: directly from source AST (born-digital), extracted post-hoc from PDF (extracted), or manually written (authored)."
+    }
+  },
+  "additionalProperties": true
+}

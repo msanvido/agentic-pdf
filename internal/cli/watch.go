@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -48,7 +49,7 @@ func Watch(spoolDir, outDir string, deleteOriginal bool) error {
 	process := func(name string) {
 		path := filepath.Join(spoolAbs, name)
 		info, err := os.Stat(path)
-		if err != nil || info.IsDir() || filepath.Ext(name) != ".pdf" || isHidden(name) {
+		if err != nil || info.IsDir() || !hasPDFExt(name) || isHidden(name) {
 			return
 		}
 		if err := convertSpooledFile(path, outAbs); err != nil {
@@ -63,15 +64,20 @@ func Watch(spoolDir, outDir string, deleteOriginal bool) error {
 	// Quiescence loop: only convert once a file has been stable for a moment,
 	// so partially-written spool files are not processed.
 	stableWait := 700 * time.Millisecond
+	var mu sync.Mutex
 	timers := map[string]*time.Timer{}
 
 	settle := func(name string) {
+		mu.Lock()
+		defer mu.Unlock()
 		if t, ok := timers[name]; ok {
 			t.Reset(stableWait)
 			return
 		}
 		timers[name] = time.AfterFunc(stableWait, func() {
+			mu.Lock()
 			delete(timers, name)
+			mu.Unlock()
 			process(name)
 		})
 	}
@@ -87,10 +93,12 @@ func Watch(spoolDir, outDir string, deleteOriginal bool) error {
 			case ev.Has(fsnotify.Create), ev.Has(fsnotify.Write), ev.Has(fsnotify.Rename):
 				settle(name)
 			case ev.Has(fsnotify.Remove):
+				mu.Lock()
 				if t, ok := timers[name]; ok {
 					t.Stop()
 					delete(timers, name)
 				}
+				mu.Unlock()
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -107,19 +115,26 @@ func convertSpooledFile(path, outAbs string) error {
 		return err
 	}
 	base := filepath.Base(path)
-	outPath := filepath.Join(outAbs, base[:len(base)-len(".pdf")]+" (agentic).pdf")
+	stem := base[:len(base)-len(filepath.Ext(base))]
+	outPath := uniqueOutputPath(outAbs, stem+" (agentic)", ".pdf")
 
 	// Already an agentic file? Leave it untouched.
-	if atts, err := readAtts(data); err == nil && hasLayerAtt(atts) {
+	if atts, err := core.ReadAttachments(data); err == nil && hasLayerAtt(atts) {
 		fmt.Fprintf(os.Stderr, "⏭  %s already carries an agent layer\n", base)
 		return nil
 	}
 
-	pages, err := core.ExtractPages(data)
+	var title, author string
+	if info, ierr := core.ReadPDFInfo(data); ierr == nil && info != nil {
+		title = info.Title
+		author = info.Author
+	}
+
+	pages, err := core.ExtractPagesAuto(path, data)
 	if err != nil {
 		return fmt.Errorf("extracting text: %w", err)
 	}
-	result, err := core.InjectAgentLayer(data, pages, "", "", "", "", "", true)
+	result, err := core.InjectAgentLayer(data, pages, title, author, "", "", "", true)
 	if err != nil {
 		return err
 	}
@@ -143,10 +158,6 @@ func hasLayerAtt(atts []core.Attachment) bool {
 		}
 	}
 	return false
-}
-
-func readAtts(data []byte) ([]core.Attachment, error) {
-	return core.ReadAttachments(data)
 }
 
 func isHidden(name string) bool {

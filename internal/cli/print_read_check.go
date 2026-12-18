@@ -1,14 +1,23 @@
 package cli
 
 import (
-	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/msanvido/agentic-pdf/internal/core"
 )
+
+// ErrCheckFailed signals that a check/validation failed (exit code 1 without
+// printing an extra "error:" wrapper).
+type ErrCheckFailed struct {
+	Reason string
+}
+
+func (e ErrCheckFailed) Error() string { return e.Reason }
 
 // Agentify automatically extracts everything from the source document
 // (text, tables, figures, metadata) using the best available extraction
@@ -38,12 +47,8 @@ func Agentify(input, output, title, author, canonical string, withHTML bool) err
 		author = existingAuthor
 	}
 
-	if canonical == "" {
-		if abs, aerr := filepath.Abs(input); aerr == nil {
-			canonical = "file://" + abs
-		}
-	}
-
+	// Never auto-embed local file:// paths as canonical URIs (privacy/PII leak).
+	// Callers opt in explicitly with --canonical.
 	pages, err := core.ExtractPagesAuto(input, pdfBytes)
 	if err != nil {
 		return err
@@ -59,9 +64,9 @@ func Agentify(input, output, title, author, canonical string, withHTML bool) err
 	return nil
 }
 
-// Print embeds user-provided agent markdown (and optional extra attachments)
-// into a PDF manually — no automatic extraction.
-func Print(input, output, mdFile, htmlFile string, attaches []string, title, canonical string) error {
+// Print embeds user-provided agent markdown, optional HTML, and extra
+// attachments into a PDF manually — no automatic extraction.
+func Print(input, output, mdFile, htmlFile string, attaches []string, title, author, canonical string) error {
 	if output == "" {
 		ext := filepath.Ext(input)
 		output = input[:len(input)-len(ext)] + ".print.pdf"
@@ -77,15 +82,21 @@ func Print(input, output, mdFile, htmlFile string, attaches []string, title, can
 		return err
 	}
 
-	var mdContent []byte
+	var mdContent, htmlContent []byte
 	if mdFile != "" {
 		mdContent, err = os.ReadFile(mdFile)
 		if err != nil {
 			return err
 		}
 	}
+	if htmlFile != "" {
+		htmlContent, err = os.ReadFile(htmlFile)
+		if err != nil {
+			return err
+		}
+	}
 
-	result, err := core.InjectCustom(pdfBytes, mdContent, attaches, title, canonical)
+	result, err := core.InjectCustom(pdfBytes, mdContent, htmlContent, attaches, title, author, canonical)
 	if err != nil {
 		return err
 	}
@@ -96,8 +107,13 @@ func Print(input, output, mdFile, htmlFile string, attaches []string, title, can
 	return nil
 }
 
-// Read prints the agent layer in the requested format.
+// Read prints the agent layer in the requested format to stdout.
 func Read(input string, raw, htmlMode, meta bool) error {
+	return ReadTo(os.Stdout, input, raw, htmlMode, meta)
+}
+
+// ReadTo writes the requested view of the agent layer to w.
+func ReadTo(w io.Writer, input string, raw, htmlMode, meta bool) error {
 	data, err := os.ReadFile(input)
 	if err != nil {
 		return err
@@ -122,67 +138,102 @@ func Read(input string, raw, htmlMode, meta bool) error {
 	switch {
 	case meta:
 		props, _ := core.ReadProperties(data)
+		keywords, _ := core.ReadKeywords(data)
 		fm, _ := core.ParseFrontmatter(string(md))
-		fmt.Println(toJSON(props))
-		fmt.Println("---")
-		fmt.Println(toJSON(fm))
+		payload := map[string]any{
+			"info":        props,
+			"keywords":    keywords,
+			"frontmatter": fm,
+		}
+		b, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(w, string(b))
+		return err
 	case raw:
-		os.Stdout.Write(md)
+		_, err = w.Write(md)
+		return err
 	case htmlMode:
 		if html != nil {
-			os.Stdout.Write(html)
-		} else {
-			fmt.Print(core.MarkdownToHTML(string(md)))
+			_, err = w.Write(html)
+			return err
 		}
+		_, err = io.WriteString(w, core.MarkdownToHTML(string(md)))
+		return err
 	default:
-		s := string(md)
-		if m := frontmatterBlock(s); m != "" {
-			fmt.Println(m)
-		}
-		fmt.Print(trimFrontmatter(s))
+		_, body := core.ParseFrontmatter(string(md))
+		_, err = io.WriteString(w, body)
+		return err
 	}
-	return nil
 }
 
-// Check reports whether a PDF carries an agentic layer; exits 1 if not.
-func Check(input string) error {
+// Check validates a PDF against the Agentic PDF specification and reports
+// conformance and quality score.
+func Check(input string, strict, jsonOut bool) error {
+	return CheckTo(os.Stdout, input, strict, jsonOut)
+}
+
+// CheckTo writes the validation report to w. Returns ErrCheckFailed if no
+// agent.md layer exists, or (when strict=true) if any MUST requirement fails.
+func CheckTo(w io.Writer, input string, strict, jsonOut bool) error {
 	data, err := os.ReadFile(input)
 	if err != nil {
 		return err
 	}
-	atts, err := core.ReadAttachments(data)
+	rep, err := core.Validate(data)
 	if err != nil {
 		return err
 	}
-	hasMD, hasHTML, hasLLMS := false, false, false
-	var md []byte
-	for _, a := range atts {
-		switch a.Name {
-		case core.AgentMD:
-			hasMD, md = true, a.Data
-		case core.AgentHTML:
-			hasHTML = true
-		case core.LLMSTxt:
-			hasLLMS = true
+
+	if jsonOut {
+		b, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(w, string(b))
+	} else if !rep.HasMD {
+		fmt.Fprintf(w, "%s: no agentic layer (agent.md missing)\n", input)
+	} else {
+		status := "conforming"
+		if !rep.Conforming {
+			status = "non-conforming"
+		}
+		fmt.Fprintf(w, "%s: agentic layer present (%s · score %d/100 · %s)\n",
+			input, status, rep.Score, rep.Rating)
+		fmt.Fprintf(w, "  spec:       %s\n", orUnknown(rep.SpecVersion))
+		fmt.Fprintf(w, "  title:      %s\n", orUnknown(rep.Title))
+		if rep.Author != "" {
+			fmt.Fprintf(w, "  author:     %s\n", rep.Author)
+		}
+		if rep.SourceMode != "" {
+			fmt.Fprintf(w, "  mode:       %s\n", rep.SourceMode)
+		}
+		fmt.Fprintf(w, "  updated:    %s\n", orUnknown(rep.LastUpdated))
+		fmt.Fprintf(w, "  agent.md:   %s\n", yesNo(rep.HasMD))
+		fmt.Fprintf(w, "  agent.html: %s\n", yesNo(rep.HasHTML))
+		fmt.Fprintf(w, "  llms.txt:   %s\n", yesNo(rep.HasLLMS))
+		fmt.Fprintf(w, "  PDF/AF:     %s\n", yesNo(rep.HasAF))
+		fmt.Fprintf(w, "  XMP:        %s\n", yesNo(rep.HasXMP))
+		if rep.FidelityOverlap >= 0 {
+			fmt.Fprintf(w, "  fidelity:   %.0f%% visual token overlap\n", rep.FidelityOverlap*100)
+		}
+		for _, c := range rep.Checks {
+			if !c.Passed {
+				fmt.Fprintf(w, "  ✗ [%s] %s: %s\n", c.Level, c.ID, c.Detail)
+			}
+		}
+		for _, warn := range rep.Warnings {
+			fmt.Fprintf(w, "  ⚠ %s\n", warn)
 		}
 	}
-	if !hasMD && !hasHTML {
-		fmt.Printf("%s: no agentic layer\n", input)
-		os.Exit(1)
+
+	if !rep.HasMD {
+		return ErrCheckFailed{Reason: "no agentic layer"}
 	}
-	props, _ := core.ReadProperties(data)
-	fm, _ := core.ParseFrontmatter(string(md))
-	title := fm["title"]
-	if title == "" {
-		title = props["Title"]
+	if strict && !rep.Conforming {
+		return ErrCheckFailed{Reason: "document does not conform to all MUST requirements"}
 	}
-	fmt.Printf("%s: agentic layer present\n", input)
-	fmt.Printf("  spec:     %s\n", orUnknown(props[core.InfoKey]))
-	fmt.Printf("  title:    %s\n", orUnknown(title))
-	fmt.Printf("  updated:  %s\n", orUnknown(fm["last_updated"]))
-	fmt.Printf("  agent.md: %s\n", yesNo(hasMD))
-	fmt.Printf("  agent.html: %s\n", yesNo(hasHTML))
-	fmt.Printf("  llms.txt: %s\n", yesNo(hasLLMS))
 	return nil
 }
 
@@ -216,6 +267,7 @@ func orUnknown(s string) string {
 	}
 	return s
 }
+
 func yesNo(b bool) string {
 	if b {
 		return "yes"
@@ -223,25 +275,22 @@ func yesNo(b bool) string {
 	return "no"
 }
 
-func frontmatterBlock(md string) string {
-	if !bytes.HasPrefix([]byte(md), []byte("---\n")) {
-		return ""
+// uniqueOutputPath returns dir/stem+suffix unless it already exists, in which
+// case it appends " (2)", " (3)", ... so previous prints are never overwritten.
+func uniqueOutputPath(dir, stem, suffix string) string {
+	candidate := filepath.Join(dir, stem+suffix)
+	if _, err := os.Stat(candidate); os.IsNotExist(err) {
+		return candidate
 	}
-	end := strings.Index(md[4:], "\n---")
-	if end < 0 {
-		return ""
+	for n := 2; n < 10000; n++ {
+		c := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, n, suffix))
+		if _, err := os.Stat(c); os.IsNotExist(err) {
+			return c
+		}
 	}
-	return "---" + md[3:4+end+4] + "\n"
+	return candidate
 }
 
-func trimFrontmatter(md string) string {
-	if !strings.HasPrefix(md, "---\n") {
-		return md
-	}
-	end := strings.Index(md[4:], "\n---")
-	if end < 0 {
-		return md
-	}
-	rest := md[4+end+4:]
-	return strings.TrimPrefix(rest, "\n")
+func hasPDFExt(name string) bool {
+	return strings.EqualFold(filepath.Ext(name), ".pdf")
 }

@@ -75,13 +75,15 @@ func DetectTables(pages []PageText) []Table {
 	return tables
 }
 
-// DetectFigures collects figure/chart/exhibit captions. Charts in PDFs are
-// vector or raster drawings whose pixels cannot be conveyed as text; their
-// captions and locations can be, and give agents provenance.
+// DetectFigures collects figure/chart/exhibit captions, joining multi-line
+// caption continuations when they immediately follow on the next line.
+// Charts in PDFs are vector or raster drawings whose pixels cannot be conveyed
+// as text; their captions and locations give agents provenance.
 func DetectFigures(pages []PageText) []Figure {
 	var figures []Figure
 	for _, pg := range pages {
-		for _, line := range pg.Lines {
+		for i := 0; i < len(pg.Lines); i++ {
+			line := ligatureFixer.Replace(pg.Lines[i])
 			m := captionRE.FindStringSubmatch(line)
 			if m == nil || m[1] == "Table" || strings.HasPrefix(line, "Table") {
 				continue
@@ -93,6 +95,23 @@ func DetectFigures(pages []PageText) []Figure {
 			title := strings.TrimSpace(m[3])
 			if title == "" {
 				continue
+			}
+			// Absorb continuation lines that belong to the same caption sentence.
+			for j := i + 1; j < len(pg.Lines) && j <= i+3; j++ {
+				cont := strings.TrimSpace(ligatureFixer.Replace(pg.Lines[j]))
+				if cont == "" || captionRE.MatchString(cont) || bulletRE.MatchString(cont) {
+					break
+				}
+				// Stop if previous text ended a complete sentence and next line
+				// looks like a new heading/section rather than caption continuation.
+				if strings.HasSuffix(title, ".") && len(cont) < 25 {
+					break
+				}
+				title += " " + cont
+				i = j
+				if strings.HasSuffix(cont, ".") {
+					break
+				}
 			}
 			figures = append(figures, Figure{Page: pg.Page, Kind: kind, Number: m[2], Title: title})
 		}

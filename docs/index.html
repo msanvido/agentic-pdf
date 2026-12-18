@@ -24,7 +24,7 @@
 <div class="wrap">
 
 <section class="hero" id="top">
-  <span class="kicker">Specification · v1.1</span>
+  <span class="kicker">Specification · v1.2</span>
   <h1>Agent readability,<br>for <em>PDF documents</em>.</h1>
   <p class="lead">
     PDFs carry most of the world's important information — reports, invoices,
@@ -216,13 +216,13 @@ agentic-pdf check report.pdf
 <span class="c"># hand the markdown straight to an LLM</span>
 agentic-pdf read report.pdf --raw | llm "summarize this"</code></pre>
   <ul class="checklist">
-    <li><code>agent.md</code> attachment present, MIME type <code>text/markdown</code></li>
-    <li>Frontmatter includes <code>title</code>, <code>description</code> (50+ chars), <code>doc_version</code>, <code>last_updated</code>, <code>generator</code></li>
-    <li>Body contains <code># Title</code>, <code>## Summary</code>, <code>## Content</code>, <code>## Sitemap</code>, <code>## Glossary</code> sections</li>
+    <li><code>agent.md</code> attachment present, MIME type <code>text/markdown</code>, linked in Catalog <code>/AF</code> with <code>/AFRelationship /Alternative</code></li>
+    <li>Frontmatter includes <code>title</code>, <code>description</code> (50+ chars), <code>doc_version</code>, <code>last_updated</code>, <code>generator</code>, and optional <code>source_mode</code></li>
+    <li>Body contains <code># Title</code>, <code>## Summary</code>, <code>## Content</code>, <code>## Sitemap</code>, <code>## Glossary</code> sections in order</li>
     <li>Tabular content mirrored as markdown tables in <code>## Tables</code>; figure/chart captions listed in <code>## Figures</code> with page references (when the source contains them)</li>
-    <li>Info dictionary sets <code>AgentReadability</code> = <code>agentic-pdf-spec/1.1</code></li>
-    <li>Canonical source recorded via frontmatter <code>canonical</code> and Info key <code>CanonicalSource</code></li>
-    <li>Visual pages byte-for-byte equivalent in appearance to a non-agentic print</li>
+    <li>Info dictionary sets <code>AgentReadability</code> = <code>agentic-pdf-spec/1.2</code> and XMP metadata declares <code>https://agenticpdf.org/ns/1.0/</code></li>
+    <li>Canonical source recorded via frontmatter <code>canonical</code> and Info key <code>CanonicalSource</code> (public URIs only — never local <code>file://</code> paths by default)</li>
+    <li>Visual pages pixel-for-pixel equivalent in appearance to a non-agentic print</li>
     <li>(Recommended) <code>agent.html</code> mirror attached with meta description + og tags</li>
   </ul>
 </section>
@@ -238,15 +238,18 @@ agentic-pdf read report.pdf --raw | llm "summarize this"</code></pre>
     <tr><td><code>doc_version</code></td><td>yes</td><td>Version of <em>this document</em>, not the spec (e.g. <code>"2.1"</code>)</td></tr>
     <tr><td><code>last_updated</code></td><td>yes</td><td>ISO-8601 timestamp of last modification</td></tr>
     <tr><td><code>canonical</code></td><td>recommended</td><td>URI of the authoritative source (file path or URL)</td></tr>
-    <tr><td><code>generator</code></td><td>yes</td><td>Tool + spec version, e.g. <code>"agentic-pdf/0.2.0"</code></td></tr>
+    <tr><td><code>generator</code></td><td>yes</td><td>Tool + spec version, e.g. <code>"agentic-pdf/1.2"</code></td></tr>
     <tr><td><code>source_pages</code></td><td>optional</td><td>Page count, so agents can gauge completeness</td></tr>
+    <tr><td><code>source_mode</code></td><td>recommended</td><td>Provenance: <code>born-digital</code>, <code>extracted</code>, or <code>authored</code></td></tr>
   </table>
 
-  <h3>Info dictionary keys</h3>
+  <h3>Info dictionary &amp; XMP metadata</h3>
   <table>
     <tr><th>Key</th><th>Value</th><th>Purpose</th></tr>
-    <tr><td><code>AgentReadability</code></td><td><code>agentic-pdf-spec/1.1</code></td><td>Marks conformance and spec version — the "this PDF is agent-readable" flag</td></tr>
-    <tr><td><code>CanonicalSource</code></td><td>URI string</td><td>Authoritative source location</td></tr>
+    <tr><td><code>AgentReadability</code></td><td><code>agentic-pdf-spec/1.2</code></td><td>Marks conformance and spec version — the "this PDF is agent-readable" flag</td></tr>
+    <tr><td>XMP <code>agentic:specVersion</code></td><td><code>1.2</code> (ns <code>https://agenticpdf.org/ns/1.0/</code>)</td><td>PDF 2.0 / PDF/A-3 compliant machine-readable declaration</td></tr>
+    <tr><td>Catalog <code>/AF</code></td><td>Filespec refs with <code>/AFRelationship /Alternative</code></td><td>PDF 2.0 / PDF/A-3 Associated Files linkage (same mechanism as Factur-X/ZUGFeRD)</td></tr>
+    <tr><td><code>CanonicalSource</code></td><td>URI string</td><td>Authoritative public source location</td></tr>
     <tr><td><code>Title</code> / <code>Subject</code></td><td>mirrors frontmatter</td><td>Standard PDF metadata stays consistent with the layer</td></tr>
     <tr><td><code>Keywords</code></td><td><code>agent-readable agentic-pdf llm-readable</code></td><td>Searchable marker for indexing tools</td></tr>
   </table>
@@ -342,13 +345,13 @@ agentic-pdf read report.pdf --raw | llm "summarize this"</code></pre>
     <tr><td>Glossary covers detected terminology</td><td>low</td></tr>
     <tr><td>Tables rendered as markdown; figure captions preserved with page refs</td><td>low (bonus)</td></tr>
   </table>
-  <p class="muted">Ratings: 90–100 excellent · 70–89 good · 50–89 fair · below 50 needs work.</p>
+  <p class="muted">Ratings: 90–100 excellent · 70–89 good · 50–69 fair · below 50 needs work.</p>
   <div class="callout green">
     <strong>Verify now:</strong> drop any PDF into the
     <a href="viewer/">viewer</a> — it renders the visual pages, extracts
     <code>agent.md</code> client-side, and shows the badge
     <span style="color:var(--green)">agentic layer ✔</span> only for conforming files.
-    Or run <code>agentic-pdf check file.pdf</code>.
+    Or run <code>agentic-pdf check file.pdf --strict --json</code>.
   </div>
 </section>
 
@@ -430,7 +433,7 @@ python -c "import pikepdf; \
 </section>
 
 <footer class="site-footer">
-  <span>agentic-pdf · spec v1.1</span>
+  <span>agentic-pdf · spec v1.2</span>
   <a href="https://github.com/msanvido/agentic-pdf">GitHub</a>
   <a href="viewer/">Viewer</a>
   <a href="https://vercel.com/kb/guide/agent-readability-spec">Inspiration: Vercel agent-readability spec</a>

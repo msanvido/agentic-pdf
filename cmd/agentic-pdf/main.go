@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -9,7 +10,7 @@ import (
 	"github.com/msanvido/agentic-pdf/internal/viewer"
 )
 
-var version = "0.2.0"
+var version = "0.3.0"
 
 func help() string {
 	return `agentic-pdf v` + version + ` — PDF printer driver + viewer with a hidden agent-readable layer
@@ -21,7 +22,7 @@ Usage:
       Works on PDFs and any cupsfilter-convertible input.
 
   agentic-pdf print <input.pdf> --md agent.md [--html agent.html]
-      [--attach file ...] [-o out.pdf] [--title "T"] [--canonical URL]
+      [--attach file ...] [-o out.pdf] [--title "T"] [--author "A"] [--canonical URL]
       Embed a MANUALLY authored agent layer. No extraction happens.
 
   agentic-pdf read <file.pdf> [--raw | --html | --meta]
@@ -33,9 +34,12 @@ Usage:
 
   agentic-pdf view <file.pdf> [--port 4173] [--no-browser]
       Serve the viewer at http://localhost:<port>/?file=doc.pdf
+      (also serves /doc.pdf, /agent.md, /agent.html, and Accept: text/markdown)
 
-  agentic-pdf check <file.pdf>
-      Exit 0 and print a summary if the file carries an agentic layer.
+  agentic-pdf check <file.pdf> [--strict] [--json]
+      Validate conformance against the Agentic PDF spec and compute a 0–100 score.
+        --strict    exit 1 unless all MUST requirements pass
+        --json      output full validation report as JSON
 
   agentic-pdf install-backend [--spool DIR]   Install CUPS virtual printer (sudo)
   agentic-pdf uninstall-backend               Remove the CUPS virtual printer
@@ -91,14 +95,21 @@ func main() {
 	case "receive":
 		err = cmdReceive(args[1:])
 	case "debug-tables":
-		err = cli.DebugTables(args[1])
+		if len(args) < 2 {
+			err = fmt.Errorf("debug-tables: missing <file.pdf>")
+		} else {
+			err = cli.DebugTables(args[1])
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
 		fmt.Print(help())
 		os.Exit(1)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		var checkErr cli.ErrCheckFailed
+		if !errors.As(err, &checkErr) {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		}
 		os.Exit(1)
 	}
 }
@@ -154,6 +165,7 @@ func cmdPrint(args []string) error {
 	mdFile := ""
 	htmlFile := ""
 	title := ""
+	author := ""
 	canonical := ""
 	var attaches []string
 	for i := 0; i < len(args); i++ {
@@ -188,6 +200,12 @@ func cmdPrint(args []string) error {
 				return fmt.Errorf("print: --title needs a value")
 			}
 			title = args[i]
+		case "--author":
+			i++
+			if i >= len(args) {
+				return fmt.Errorf("print: --author needs a value")
+			}
+			author = args[i]
 		case "--canonical":
 			i++
 			if i >= len(args) {
@@ -201,7 +219,7 @@ func cmdPrint(args []string) error {
 	if input == "" {
 		return fmt.Errorf("print: missing <input>")
 	}
-	return cli.Print(input, out, mdFile, htmlFile, attaches, title, canonical)
+	return cli.Print(input, out, mdFile, htmlFile, attaches, title, author, canonical)
 }
 
 func cmdRead(args []string) error {
@@ -227,15 +245,26 @@ func cmdRead(args []string) error {
 
 func cmdCheck(args []string) error {
 	input := ""
+	strict := false
+	jsonOut := false
 	for _, a := range args {
-		if a != "" && a[0] != '-' {
-			input = a
+		switch a {
+		case "--strict":
+			strict = true
+		case "--json":
+			jsonOut = true
+		case "--score":
+			// score is always printed in human output; accept flag for convenience
+		default:
+			if a != "" && a[0] != '-' {
+				input = a
+			}
 		}
 	}
 	if input == "" {
 		return fmt.Errorf("check: missing <file.pdf>")
 	}
-	return cli.Check(input)
+	return cli.Check(input, strict, jsonOut)
 }
 
 func cmdView(args []string) error {

@@ -40,6 +40,9 @@
   #agent-content pre { background:#222228; padding:12px; border-radius:8px; overflow-x:auto; }
   #agent-content a { color:var(--accent); }
   #agent-content blockquote { border-left:3px solid var(--accent); margin-left:0; padding-left:12px; color:var(--muted); }
+  #agent-content table { border-collapse:collapse; width:100%; margin:12px 0; font-size:13px; }
+  #agent-content th, #agent-content td { border:1px solid #30303a; padding:6px 8px; text-align:left; }
+  #agent-content th { background:#24242d; }
   #agent-raw { margin:0; font-family:"SF Mono",Menlo,monospace; font-size:12px; white-space:pre-wrap; word-break:break-word; color:#c8e1ff; }
   .fm { background:#20202a; border:1px solid #30303a; border-radius:8px; padding:10px 12px; margin-bottom:16px; font-family:monospace; font-size:11px; color:var(--muted); white-space:pre-wrap; }
   .crumb { color:var(--muted); font-weight:400; font-size:13px; }
@@ -115,7 +118,7 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       loadPdf(new Uint8Array(await res.arrayBuffer()), url);
     } catch (err) {
-      pane.innerHTML = `<div class="empty">⚠️ Could not load ${url}: ${err.message}</div>`;
+      showError(`Could not load ${url}: ${err.message}`);
     }
   }
 
@@ -169,7 +172,56 @@
   }
 
   function showError(msg) {
-    pane.innerHTML = `<div class="empty">⚠️ ${msg}</div>`;
+    pane.innerHTML = "";
+    const div = document.createElement("div");
+    div.className = "empty";
+    div.textContent = `⚠️ ${msg}`;
+    pane.appendChild(div);
+  }
+
+  // Strict DOM allowlist sanitizer so untrusted agent.md cannot execute XSS.
+  const ALLOWED_TAGS = new Set([
+    "H1","H2","H3","H4","H5","H6","P","BR","HR","BLOCKQUOTE","PRE","CODE",
+    "UL","OL","LI","STRONG","B","EM","I","DEL","A","TABLE","THEAD","TBODY",
+    "TR","TH","TD","SPAN","DIV"
+  ]);
+  function isSafeHref(href) {
+    const v = String(href || "").trim().toLowerCase();
+    return v && !v.startsWith("javascript:") && !v.startsWith("vbscript:") && !v.startsWith("data:");
+  }
+  function sanitizeInto(rawHtml) {
+    const tpl = document.createElement("template");
+    tpl.innerHTML = rawHtml;
+    const clean = (node) => {
+      const out = document.createDocumentFragment();
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          out.appendChild(document.createTextNode(child.textContent));
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+          const tag = child.tagName.toUpperCase();
+          if (tag === "SCRIPT" || tag === "STYLE" || tag === "IFRAME" || tag === "OBJECT" || tag === "EMBED") {
+            continue;
+          }
+          if (!ALLOWED_TAGS.has(tag)) {
+            out.appendChild(clean(child));
+            continue;
+          }
+          const el = document.createElement(tag.toLowerCase());
+          if (tag === "A") {
+            const href = child.getAttribute("href");
+            if (isSafeHref(href)) {
+              el.setAttribute("href", href);
+              el.setAttribute("rel", "noopener noreferrer");
+              el.setAttribute("target", "_blank");
+            }
+          }
+          el.appendChild(clean(child));
+          out.appendChild(el);
+        }
+      }
+      return out;
+    };
+    return clean(tpl.content);
   }
 
   async function loadPdf(data, name) {
@@ -232,7 +284,7 @@
       renderedEl.appendChild(card);
     }
     const holder = document.createElement("div");
-    holder.innerHTML = marked.parse(body);
+    holder.appendChild(sanitizeInto(marked.parse(body)));
     renderedEl.appendChild(holder);
 
     agentPane.classList.remove("hidden");

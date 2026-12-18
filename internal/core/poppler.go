@@ -2,13 +2,16 @@ package core
 
 import (
 	"bytes"
+	"context"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ExtractPagesAuto extracts text using the best extractor available:
@@ -24,24 +27,12 @@ func ExtractPagesAuto(pdfPath string, pdfBytes []byte) ([]PageText, error) {
 	return ExtractPages(pdfBytes)
 }
 
-var (
-	wordTagRE  = regexp.MustCompile(`<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)"[^>]*>(.*?)</word>`)
-	pageOpenRE = regexp.MustCompile(`<page [^>]*>`)
-)
-
-type popWord struct {
-	S          string
-	X, Y, W, H float64
-}
-
 // extractViaPoppler runs `pdftotext -bbox-layout` and converts the XHTML
-// output into PageText (lines reconstructed from word boxes; words kept for
-// table/figure detection).
+// output into PageText (lines reconstructed from word boxes; words normalized
+// to bottom-up PDF coordinates for consistent table/heading detection).
 func extractViaPoppler(pdftotext, pdfPath string, pdfBytes []byte) ([]PageText, error) {
 	tmpIn := pdfPath
-	tmpOut := ""
-	cleanup := func() {}
-	if tmpIn == "" || !fileExists(tmpIn) {
+	if tmpIn == "" || !fileExists(tmpIn) || !isPDFFile(tmpIn) {
 		f, err := os.CreateTemp("", "agentic-pdf-in-*.pdf")
 		if err != nil {
 			return nil, err
@@ -58,15 +49,19 @@ func extractViaPoppler(pdftotext, pdfPath string, pdfBytes []byte) ([]PageText, 
 	if err != nil {
 		return nil, err
 	}
-	tmpOut = htmlFile.Name()
+	tmpOut := htmlFile.Name()
 	htmlFile.Close()
-	cleanup = func() { os.Remove(tmpOut) }
-	defer cleanup()
+	defer os.Remove(tmpOut)
 
-	cmd := exec.Command(pdftotext, "-bbox-layout", tmpIn, tmpOut)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, pdftotext, "-bbox-layout", tmpIn, tmpOut)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("pdftotext timed out after 60s")
+		}
 		return nil, fmt.Errorf("pdftotext: %s", strings.TrimSpace(stderr.String()))
 	}
 
@@ -74,7 +69,7 @@ func extractViaPoppler(pdftotext, pdfPath string, pdfBytes []byte) ([]PageText, 
 	if err != nil {
 		return nil, err
 	}
-	return parsePopplerBbox(string(raw))
+	return parsePopplerBbox(raw)
 }
 
 func fileExists(p string) bool {
@@ -82,156 +77,207 @@ func fileExists(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// parsePopplerBbox converts pdftotext -bbox-layout XHTML into PageText.
-// Poppler emits <flow><line><word/>… per page; y grows downward (top-based),
-// which is fine — row grouping only needs same-row words to share Y.
-func parsePopplerBbox(xml string) ([]PageText, error) {
+func isPDFFile(p string) bool {
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [5]byte
+	n, _ := f.Read(hdr[:])
+	return n >= 5 && bytes.Equal(hdr[:5], []byte("%PDF-"))
+}
+
+// parsePopplerBbox decodes pdftotext -bbox-layout XHTML using encoding/xml.
+// Poppler emits <page width height><flow><block><line><word xMin yMin xMax yMax>
+// with top-down Y coordinates; we normalize Y to bottom-up (pageHeight - yMin)
+// so all downstream code shares a single coordinate convention.
+func parsePopplerBbox(raw []byte) ([]PageText, error) {
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	dec.Strict = false
+	dec.AutoClose = xml.HTMLAutoClose
+	dec.Entity = xml.HTMLEntity
+
 	var pages []PageText
+	var curPage *PageText
+	var curPageHeight float64
+	var curLineWords []WordPos
+	var inWord bool
+	var curWord WordPos
+	var wordText strings.Builder
 	pageNo := 0
 
-	for _, block := range splitTopLevel(xml, pageOpenRE) {
-		if !strings.Contains(block, "<line") && !strings.Contains(block, "<word") {
-			continue
+	flushLine := func() {
+		if curPage == nil || len(curLineWords) == 0 {
+			curLineWords = nil
+			return
 		}
-		pageNo++
-		pt := PageText{Page: pageNo}
-
-		for _, lineBlock := range splitByRegex(block, `<line [^>]*>`) {
-			words := parseWords(lineBlock)
-			if len(words) == 0 {
-				continue
-			}
-			pt.Words = append(pt.Words, words...)
-			line := joinWordsToLine(words)
-			if line != "" {
-				pt.Lines = append(pt.Lines, line)
-			} else if len(pt.Lines) > 0 && pt.Lines[len(pt.Lines)-1] != "" {
-				pt.Lines = append(pt.Lines, "")
+		curPage.Words = append(curPage.Words, curLineWords...)
+		for _, l := range joinWordsToLines(curLineWords) {
+			if l != "" {
+				curPage.Lines = append(curPage.Lines, l)
 			}
 		}
-		pages = append(pages, pt)
+		curLineWords = nil
 	}
+
+	flushBlockBreak := func() {
+		if curPage != nil && len(curPage.Lines) > 0 && curPage.Lines[len(curPage.Lines)-1] != "" {
+			curPage.Lines = append(curPage.Lines, "")
+		}
+	}
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// If we already extracted pages before a trailing XML quirk, keep them.
+			if len(pages) > 0 {
+				break
+			}
+			return nil, fmt.Errorf("parsing poppler bbox XML: %w", err)
+		}
+
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch strings.ToLower(t.Name.Local) {
+			case "page":
+				pageNo++
+				curPageHeight = 792.0 // fallback Letter height if attribute absent
+				for _, a := range t.Attr {
+					if strings.EqualFold(a.Name.Local, "height") {
+						if h, perr := strconv.ParseFloat(a.Value, 64); perr == nil && h > 0 {
+							curPageHeight = h
+						}
+					}
+				}
+				pages = append(pages, PageText{Page: pageNo, Height: curPageHeight})
+				curPage = &pages[len(pages)-1]
+			case "line":
+				curLineWords = nil
+			case "word":
+				inWord = true
+				wordText.Reset()
+				var xMin, yMin, xMax, yMax float64
+				for _, a := range t.Attr {
+					switch strings.ToLower(a.Name.Local) {
+					case "xmin":
+						xMin, _ = strconv.ParseFloat(a.Value, 64)
+					case "ymin":
+						yMin, _ = strconv.ParseFloat(a.Value, 64)
+					case "xmax":
+						xMax, _ = strconv.ParseFloat(a.Value, 64)
+					case "ymax":
+						yMax, _ = strconv.ParseFloat(a.Value, 64)
+					}
+				}
+				h := yMax - yMin
+				if h < 0 {
+					h = 0
+				}
+				w := xMax - xMin
+				if w < 0 {
+					w = 0
+				}
+				// Convert top-down Poppler Y to bottom-up PDF Y so higher on page = larger Y.
+				curWord = WordPos{
+					X: xMin,
+					Y: curPageHeight - yMin,
+					W: w,
+					H: h,
+				}
+			}
+
+		case xml.CharData:
+			if inWord {
+				wordText.Write(t)
+			}
+
+		case xml.EndElement:
+			switch strings.ToLower(t.Name.Local) {
+			case "word":
+				if inWord {
+					s := strings.TrimSpace(wordText.String())
+					if s != "" {
+						curWord.S = s
+						curLineWords = append(curLineWords, curWord)
+					}
+					inWord = false
+				}
+			case "line":
+				flushLine()
+			case "block", "flow":
+				flushLine()
+				flushBlockBreak()
+			case "page":
+				flushLine()
+				// Trim trailing blank line on page.
+				if curPage != nil {
+					for len(curPage.Lines) > 0 && curPage.Lines[len(curPage.Lines)-1] == "" {
+						curPage.Lines = curPage.Lines[:len(curPage.Lines)-1]
+					}
+				}
+				curPage = nil
+			}
+		}
+	}
+
 	if len(pages) == 0 {
 		return nil, fmt.Errorf("poppler produced no pages")
 	}
 	return pages, nil
 }
 
-func parseWords(s string) []WordPos {
-	locs := wordTagRE.FindAllStringSubmatchIndex(s, -1)
-	words := make([]WordPos, 0, len(locs))
-	for _, loc := range locs {
-		x, _ := strconv.ParseFloat(s[loc[2]:loc[3]], 64)
-		y, _ := strconv.ParseFloat(s[loc[4]:loc[5]], 64)
-		x2, _ := strconv.ParseFloat(s[loc[6]:loc[7]], 64)
-		text := htmlUnescape(s[loc[10]:loc[11]])
-		text = htmlUnescape(text)
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
-		words = append(words, WordPos{
-			S: strings.TrimSpace(text),
-			X: x,
-			Y: y,
-			W: x2 - x,
-		})
-	}
-	sort.Slice(words, func(i, j int) bool { return words[i].X < words[j].X })
-	return words
-}
-
-// joinWordsToLine reconstructs a text line from positioned words.
-func joinWordsToLine(words []WordPos) string {
+// joinWordsToLines reconstructs ordered text lines from positioned words whose
+// Y coordinates are bottom-up (larger Y = higher on the page).
+func joinWordsToLines(words []WordPos) []string {
 	sorted := make([]WordPos, len(words))
 	copy(sorted, words)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Y > sorted[j].Y })
-	// group by row first (a <line> may contain wrapped sub-rows in tables)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].Y != sorted[j].Y {
+			return sorted[i].Y > sorted[j].Y
+		}
+		return sorted[i].X < sorted[j].X
+	})
+
 	var out []string
 	var cur []WordPos
-	prevY := -1e9
+	prevY := 0.0
+
 	flushRow := func() {
 		if len(cur) == 0 {
 			return
 		}
 		row := make([]WordPos, len(cur))
 		copy(row, cur)
-		sort.Slice(row, func(i, j int) bool { return row[i].X < row[j].X })
-		var b []byte
+		sort.SliceStable(row, func(i, j int) bool { return row[i].X < row[j].X })
+		var b strings.Builder
 		for k, w := range row {
 			if k > 0 {
 				gap := w.X - (row[k-1].X + row[k-1].W)
 				if gap > 1.5 {
-					b = append(b, ' ')
+					b.WriteByte(' ')
 				}
 			}
-			b = append(b, w.S...)
+			b.WriteString(w.S)
 		}
-		out = append(out, string(b))
+		if s := strings.TrimSpace(b.String()); s != "" {
+			out = append(out, s)
+		}
 		cur = nil
 	}
+
 	for _, w := range sorted {
-		if cur != nil && prevY-w.Y > 2.0 {
+		if len(cur) > 0 && prevY-w.Y > 2.5 {
 			flushRow()
 		}
-		if cur == nil {
+		if len(cur) == 0 {
 			prevY = w.Y
 		}
 		cur = append(cur, w)
 	}
 	flushRow()
-
-	result := ""
-	for _, l := range out {
-		l = strings.TrimSpace(l)
-		if l == "" {
-			continue
-		}
-		if result != "" {
-			result += "\n"
-		}
-		result += l
-	}
-	return result
-}
-
-func splitByRegex(s, pattern string) []string {
-	re := regexp.MustCompile(pattern)
-	locs := re.FindAllStringIndex(s, -1)
-	if len(locs) == 0 {
-		return nil
-	}
-	var parts []string
-	for i, l := range locs {
-		end := len(s)
-		if i+1 < len(locs) {
-			end = locs[i+1][0]
-		}
-		parts = append(parts, s[l[0]:end])
-	}
-	return parts
-}
-
-// splitTopLevel splits xml content at each regex match, keeping the tail.
-func splitTopLevel(xml string, re *regexp.Regexp) []string {
-	locs := re.FindAllStringIndex(xml, -1)
-	if len(locs) == 0 {
-		return []string{xml}
-	}
-	var parts []string
-	for i, l := range locs {
-		start := l[0]
-		end := len(xml)
-		if i+1 < len(locs) {
-			end = locs[i+1][0]
-		}
-		parts = append(parts, xml[start:end])
-	}
-	return parts
-}
-
-var entityReplacer = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&quot;", `"`, "&apos;", "'", "&#39;", "'")
-
-func htmlUnescape(s string) string {
-	s = strings.ReplaceAll(s, "&amp;", "&")
-	return entityReplacer.Replace(s)
+	return out
 }

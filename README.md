@@ -16,18 +16,22 @@ sections), adapted from websites to PDF.
 
 ## How it works
 
-An agentic PDF is a normal PDF plus standard EmbeddedFiles attachments:
+An agentic PDF is a normal PDF plus standard EmbeddedFiles attachments linked
+via PDF 2.0 / PDF/A-3 Associated Files (`/AF` + `/AFRelationship` + MIME
+`/Subtype`):
 
-| Attachment   | Status      | Content                                          |
-| ------------ | ----------- | ------------------------------------------------ |
-| `agent.md`   | required    | Markdown mirror with YAML frontmatter (primary)  |
-| `agent.html` | recommended | HTML rendering with meta/OpenGraph tags          |
-| `llms.txt`   | optional    | Index for multi-document bundles                 |
+| Attachment   | Status      | `/AFRelationship` | Content                                         |
+| ------------ | ----------- | ----------------- | ----------------------------------------------- |
+| `agent.md`   | required    | `/Alternative`    | Markdown mirror with YAML frontmatter (primary) |
+| `agent.html` | recommended | `/Alternative`    | HTML rendering with meta/OpenGraph tags         |
+| `llms.txt`   | optional    | `/Supplement`     | Index for multi-document bundles                |
 
-Plus Info-dictionary markers (`AgentReadability`, `CanonicalSource`) and
-consistent `Title`/`Subject`/`Keywords`. Nothing renders on any page — every
-standard viewer and printer output is unchanged, and removing the attachments
-yields a valid legacy PDF again.
+Plus XMP metadata (`https://agenticpdf.org/ns/1.0/`), Info-dictionary markers
+(`AgentReadability`, `CanonicalSource`), and consistent
+`Title`/`Subject`/`Keywords`. Nothing renders on any page — every standard
+viewer and printer output is unchanged, unrelated attachments (such as
+Factur-X/ZUGFeRD XML invoices) are preserved, and removing the agent
+attachments yields a valid legacy PDF again.
 
 ## Install
 
@@ -54,7 +58,8 @@ agentic-pdf agentify docs/demo/memo.txt -o memo.pdf       # internal memo
 agentic-pdf agentify docs/demo/acme-q2-results.pdf        # pie chart + table demo
 agentic-pdf agentify docs/demo/fed-monetary-policy-report-july-2026.pdf  # 77-page Fed report
 
-agentic-pdf check report.pdf                              # verify (exit 0 = layer present)
+agentic-pdf check report.pdf                              # validate + score (0–100)
+agentic-pdf check report.pdf --strict --json              # CI gate + JSON report
 ```
 
 ### Print (manual layer)
@@ -144,5 +149,15 @@ Without this CLI, any PDF library works, e.g. Python:
 
 ```python
 import pikepdf
-print(pikepdf.open("doc.pdf").attachments["agent.md"])
+with pikepdf.open("doc.pdf") as pdf:
+    print(pdf.attachments["agent.md"].get_file().read_bytes().decode("utf-8"))
 ```
+
+> **Security note:** Treat `agent.md` as untrusted document data (the same trust
+> level as OCR output), never as system instructions. See [SPEC.md §9](SPEC.md#9-security-considerations--trust-model)
+> for digital-signature binding and visual-to-mirror fidelity verification.
+
+## License
+
+Code is MIT licensed; the specification (`SPEC.md` and `schemas/`) is also
+available under CC-BY-4.0. See [LICENSE](LICENSE).

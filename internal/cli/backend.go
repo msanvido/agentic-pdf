@@ -2,7 +2,6 @@ package cli
 
 import (
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -24,13 +23,31 @@ var pdfFilterScript string
 // PDFs to; the user-space receiver (launchd agent) listens here.
 const DefaultReceiverPort = 47631
 
-func toJSON(v any) string {
-	b, _ := json.MarshalIndent(v, "", "  ")
-	return string(b)
+// FallbackInboxDir is the world-writable fallback directory used when the
+// localhost receiver is unreachable from the sandboxed CUPS backend.
+const FallbackInboxDir = "/var/tmp/agentic-pdf-inbox"
+
+func writeTempStaging(pattern string, content []byte, perm os.FileMode) (string, func(), error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", nil, err
+	}
+	name := f.Name()
+	if _, err := f.Write(content); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", nil, err
+	}
+	_ = os.Chmod(name, perm)
+	return name, func() { os.Remove(name) }, nil
 }
 
 // InstallBackend installs the CUPS virtual printer (macOS/Linux with CUPS).
-// InstallBackend installs the CUPS virtual printer. Architecture on macOS:
+// Architecture on macOS:
 //
 //	app --print--> cupsd (sandboxed) --> backend script
 //	                                   | curl POST localhost:<port>
@@ -45,6 +62,9 @@ func InstallBackend(spool string) error {
 	if err := os.MkdirAll(spool, 0o755); err != nil {
 		return err
 	}
+	_ = os.MkdirAll(FallbackInboxDir, 0o777)
+	_ = os.Chmod(FallbackInboxDir, 0o777)
+
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolving executable path: %w", err)
@@ -60,24 +80,27 @@ func InstallBackend(spool string) error {
 		}
 	}
 
-	// 2. Backend + filter + queue (root-owned locations).
-	script := buildBackendScript(port)
-	tmpScript := "/tmp/agentic-pdf-backend-agentpdf"
-	if err := os.WriteFile(tmpScript, []byte(script), 0o755); err != nil {
+	// 2. Backend + filter + queue (root-owned locations), staged via secure temp files.
+	tmpScript, cleanScript, err := writeTempStaging("agentic-pdf-backend-*", []byte(buildBackendScript(port)), 0o755)
+	if err != nil {
 		return err
 	}
+	defer cleanScript()
 	run("sudo", "cp", tmpScript, "/usr/libexec/cups/backend/agentpdf")
 	run("sudo", "chown", "root:wheel", "/usr/libexec/cups/backend/agentpdf")
 	run("sudo", "chmod", "755", "/usr/libexec/cups/backend/agentpdf")
 
-	ppd := "/tmp/agentic-pdf.ppd"
-	if err := os.WriteFile(ppd, []byte(agenticPPD), 0o644); err != nil {
+	ppd, cleanPPD, err := writeTempStaging("agentic-pdf-*.ppd", []byte(agenticPPD), 0o644)
+	if err != nil {
 		return err
 	}
-	pdff := "/tmp/agentic-pdf-filter"
-	if err := os.WriteFile(pdff, []byte(pdfFilterScript), 0o755); err != nil {
+	defer cleanPPD()
+
+	pdff, cleanFilter, err := writeTempStaging("agentic-pdf-filter-*", []byte(pdfFilterScript), 0o755)
+	if err != nil {
 		return err
 	}
+	defer cleanFilter()
 	run("sudo", "cp", pdff, "/usr/libexec/cups/filter/agentic_pdf")
 	run("sudo", "chown", "root:wheel", "/usr/libexec/cups/filter/agentic_pdf")
 	run("sudo", "chmod", "755", "/usr/libexec/cups/filter/agentic_pdf")
@@ -104,9 +127,6 @@ in the output folder with an embedded agent-readable layer.
 
 func installReceiveAgent(exe string, port int, spool string) error {
 	plist := receivePlistPath()
-	// Stage via /tmp and copy with sudo: a root-owned plist in the user's
-	// LaunchAgents dir makes launchd reject it (EX_CONFIG).
-	tmpPlist := "/tmp/agentic-pdf-receive.plist"
 	content := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -127,9 +147,12 @@ func installReceiveAgent(exe string, port int, spool string) error {
 </dict>
 </plist>
 `, receiveLabel, exe, port, spool, spool)
-	if err := os.WriteFile(tmpPlist, []byte(content), 0o644); err != nil {
+	tmpPlist, cleanPlist, err := writeTempStaging("agentic-pdf-receive-*.plist", []byte(content), 0o644)
+	if err != nil {
 		return err
 	}
+	defer cleanPlist()
+
 	owner := os.Getenv("SUDO_USER")
 	if owner == "" || owner == "root" {
 		owner = os.Getenv("USER")
@@ -165,7 +188,17 @@ func UninstallBackend() error {
 	fmt.Fprintln(os.Stderr, "Removing CUPS backend (requires sudo)…")
 	tryRun("sudo", "lpadmin", "-x", "AgenticPDF")
 	run("sudo", "rm", "-f", "/usr/libexec/cups/backend/agentpdf")
-	run("sudo", "launchctl", "kickstart", "-k", "system/org.cups.cupsd")
+	run("sudo", "rm", "-f", "/usr/libexec/cups/filter/agentic_pdf")
+	if runtime.GOOS == "darwin" {
+		plist := receivePlistPath()
+		if u := os.Getenv("SUDO_USER"); u != "" && u != "root" {
+			tryRun("sudo", "-u", u, "launchctl", "unload", plist)
+		} else {
+			tryRun("launchctl", "unload", plist)
+		}
+		tryRun("sudo", "rm", "-f", plist)
+		run("sudo", "launchctl", "kickstart", "-k", "system/org.cups.cupsd")
+	}
 	fmt.Println("✅ Uninstalled.")
 	return nil
 }
@@ -174,14 +207,14 @@ func buildBackendScript(port int) string {
 	return `#!/bin/sh
 # CUPS backend for agentic-pdf.
 #
-# The cupsd sandbox denies filesystem writes and (historically) flaky exec
-# of user binaries, but ALLOWS outbound network. Primary path: POST the PDF
-# spool to the user-space receiver over localhost. Fallback: shell
-# redirection into /var/tmp/agentic-pdf-inbox (probed as writable).
+# The cupsd sandbox denies arbitrary filesystem writes, so we buffer the job
+# payload safely first (supporting both $6 file argument and stdin), then POST
+# it to the user-space receiver over localhost. If the receiver is unreachable,
+# we move the buffered PDF into ` + FallbackInboxDir + ` for pickup.
 
 # Discovery (no args): advertise the device.
 if [ $# -eq 0 ]; then
-  echo "network agentpdf \\"Agentic PDF Printer\\" \\"Prints to agentic PDFs with an embedded agent-readable layer\\""
+  echo 'network agentpdf "Agentic PDF Printer" "Prints to agentic PDFs with an embedded agent-readable layer"'
   exit 0
 fi
 
@@ -192,11 +225,25 @@ say() {
   logger -t agentpdf "$*" 2>/dev/null
 }
 
-# Primary: POST to the receiver. Job data arrives on stdin.
+# Buffer job data once so fallback still has the full payload if curl fails.
+spool_tmp=$(mktemp /var/tmp/agentpdf.spool.XXXXXX 2>/dev/null || mktemp /tmp/agentpdf.spool.XXXXXX)
+if [ -z "$spool_tmp" ]; then
+  say "job $job_id: could not create temp spool file"
+  exit 1
+fi
+trap 'rm -f "$spool_tmp"' EXIT
+
+if [ -n "$file" ] && [ -r "$file" ]; then
+  cp "$file" "$spool_tmp" || { say "job $job_id: failed reading $file"; exit 1; }
+else
+  cat > "$spool_tmp" || { say "job $job_id: failed reading stdin"; exit 1; }
+fi
+
+# Primary: POST to the receiver.
 rc=$(curl -s --max-time 120 \
       -H "X-Job-Id: $job_id" \
       -H "X-Job-Title: $title" \
-      --data-binary @- \
+      --data-binary "@$spool_tmp" \
       -o /dev/null -w "%{http_code}" \
       "http://127.0.0.1:` + strconv.Itoa(port) + `/print")
 if [ "$rc" = "200" ]; then
@@ -206,9 +253,15 @@ if [ "$rc" = "200" ]; then
 fi
 say "job $job_id: receiver unreachable (HTTP $rc) - dropping to fallback inbox"
 
-# Fallback: shell redirection to /var/tmp works inside the sandbox.
-fallback="/var/tmp/agentic-pdf-inbox/job-${job_id}.pdf"
-cat > "$fallback" 2>/dev/null || { say "job $job_id: fallback write failed"; exit 1; }
+# Fallback: move buffered PDF into the shared fallback inbox.
+mkdir -p "` + FallbackInboxDir + `" 2>/dev/null
+safe_title=$(printf '%s' "$title" | tr -c 'A-Za-z0-9 _-' '_' | cut -c1-80)
+[ -z "$safe_title" ] && safe_title="Untitled"
+fallback=$(mktemp "` + FallbackInboxDir + `/agentpdf.${job_id}.${safe_title}.XXXXXX.pdf" 2>/dev/null)
+if [ -z "$fallback" ]; then
+  fallback="/tmp/agentpdf.${job_id}.${safe_title}.$$.pdf"
+fi
+cp "$spool_tmp" "$fallback" 2>/dev/null || { say "job $job_id: fallback write failed"; exit 1; }
 chmod 666 "$fallback" 2>/dev/null
 say "job $job_id: dropped $fallback"
 
