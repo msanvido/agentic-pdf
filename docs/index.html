@@ -11,10 +11,11 @@
 <body>
 
 <header class="site-header">
-  <a class="logo" href="/">agentic<span>-pdf</span></a>
+  <a class="logo" href="./">agentic<span>-pdf</span></a>
   <nav>
     <a href="#how">How it works</a>
     <a href="#checklist">Checklist</a>
+    <a href="#security">Security</a>
     <a href="https://github.com/msanvido/agentic-pdf/blob/main/SPEC.md">Spec</a>
     <a href="#tooling">Tooling</a>
     <a class="cta" href="viewer/">Open viewer →</a>
@@ -54,6 +55,8 @@
     <li><a href="#transport">Transport &amp; negotiation</a></li>
     <li><a href="#webmapping">Mapping from the web spec</a></li>
     <li><a href="#verification">Verification &amp; scoring</a></li>
+    <li><a href="#security">Security &amp; trust model</a></li>
+    <li><a href="#standards">Relationship to PDF standards</a></li>
     <li><a href="#tooling">Tooling</a></li>
     <li><a href="#agents">For agent authors</a></li>
   </ol>
@@ -163,24 +166,24 @@ endtrailer
     this specification. The attachments ride along inside the file:
   </p>
   <table>
-    <tr><th>Attachment</th><th>Status</th><th>Content</th></tr>
-    <tr><td><code>agent.md</code></td><td><strong style="color:var(--green)">required</strong></td><td>Markdown mirror of the document with YAML frontmatter (the primary agent interface)</td></tr>
-    <tr><td><code>agent.html</code></td><td>recommended</td><td>HTML rendering of the mirror, with <code>&lt;meta&gt;</code> / OpenGraph tags</td></tr>
-    <tr><td><code>llms.txt</code></td><td>optional</td><td>Index of related documents, for bundles and archives</td></tr>
+    <tr><th>Attachment</th><th>Status</th><th><code>/AFRelationship</code></th><th>Content</th></tr>
+    <tr><td><code>agent.md</code></td><td><strong style="color:var(--green)">required</strong></td><td><code>/Alternative</code></td><td>Markdown mirror of the document with YAML frontmatter (<code>text/markdown</code>)</td></tr>
+    <tr><td><code>agent.html</code></td><td>recommended</td><td><code>/Alternative</code></td><td>HTML rendering of the mirror with <code>&lt;meta&gt;</code> / OpenGraph tags (<code>text/html</code>)</td></tr>
+    <tr><td><code>llms.txt</code></td><td>optional</td><td><code>/Supplement</code></td><td>Index of related documents, for bundles and archives (<code>text/plain</code>)</td></tr>
   </table>
-  <pre><code>┌──────────────────────────────────────────────┐
-│  report.pdf                                  │
-│                                              │
-│  Pages 1–12   ← what humans see (unchanged)  │
-│                                              │
-│  EmbeddedFiles:                              │
-│    ├── agent.md    ← what agents read        │
-│    ├── agent.html  ← HTML mirror             │
-│    └── llms.txt    ← bundle index (optional) │
-│                                              │
-│  Info dict: Title, Subject,                  │
-│             AgentReadability, CanonicalSource│
-└──────────────────────────────────────────────┘</code></pre>
+  <pre><code>┌────────────────────────────────────────────────────┐
+│  report.pdf                                        │
+│                                                    │
+│  Pages 1–12   ← what humans see (pixel-identical)  │
+│                                                    │
+│  EmbeddedFiles + Catalog /AF (PDF 2.0 / PDF/A-3):  │
+│    ├── agent.md    ← /Alternative (text/markdown)  │
+│    ├── agent.html  ← /Alternative (text/html)      │
+│    └── llms.txt    ← /Supplement  (optional)       │
+│                                                    │
+│  XMP /Metadata:  agentic:specVersion, sourceMode   │
+│  Info dict:      Title, Subject, AgentReadability  │
+└────────────────────────────────────────────────────┘</code></pre>
 </section>
 
 <section id="principles">
@@ -188,8 +191,8 @@ endtrailer
   <ul class="checklist">
     <li><strong>Zero visual change.</strong> If printing or viewing the PDF would differ in any way from a non-agentic copy, the implementation is broken.</li>
     <li><strong>One extraction, full fidelity.</strong> Everything an agent needs must be in <code>agent.md</code>. It should never need to fall back to text scraping.</li>
-    <li><strong>Standard mechanisms only.</strong> PDF 1.7+ EmbeddedFiles and the Info dictionary — no proprietary sidecars or network calls.</li>
-    <li><strong>Degradable.</strong> Removing the attachments yields a perfectly valid legacy PDF.</li>
+    <li><strong>Standard mechanisms only.</strong> PDF 2.0 / PDF/A-3 Associated Files (<code>/AF</code>), EmbeddedFiles, XMP metadata, and the Info dictionary — no proprietary sidecars or network calls.</li>
+    <li><strong>Degradable &amp; non-destructive.</strong> Unrelated attachments (such as Factur-X/ZUGFeRD XML invoices) are preserved, and removing the agent layer yields a perfectly valid legacy PDF.</li>
     <li><strong>Honest mirrors.</strong> The markdown must mirror actual page content, not summaries or interpretations.</li>
   </ul>
 </section>
@@ -228,16 +231,18 @@ agentic-pdf read report.pdf --raw | llm "summarize this"</code></pre>
 </section>
 
 <section id="document-level">
-  <h2 id="document-level">Document-level requirements</h2>
+  <h2>Document-level requirements</h2>
 
   <h3>Frontmatter fields (<code>agent.md</code>)</h3>
+  <p class="muted">Formal schema: <a href="https://github.com/msanvido/agentic-pdf/blob/main/schemas/frontmatter.schema.json"><code>schemas/frontmatter.schema.json</code></a></p>
   <table>
     <tr><th>Field</th><th>Required</th><th>Description</th></tr>
-    <tr><td><code>title</code></td><td>yes</td><td>Human-readable document title; should match the visible title page</td></tr>
+    <tr><td><code>title</code></td><td>yes</td><td>Human-readable document title; should match the visible title page or PDF Info <code>Title</code></td></tr>
+    <tr><td><code>author</code></td><td>optional</td><td>Author(s), carried over from source PDF metadata when available</td></tr>
     <tr><td><code>description</code></td><td>yes</td><td>≥ 50 characters summarizing the document; also written to the PDF <code>Subject</code></td></tr>
     <tr><td><code>doc_version</code></td><td>yes</td><td>Version of <em>this document</em>, not the spec (e.g. <code>"2.1"</code>)</td></tr>
-    <tr><td><code>last_updated</code></td><td>yes</td><td>ISO-8601 timestamp of last modification</td></tr>
-    <tr><td><code>canonical</code></td><td>recommended</td><td>URI of the authoritative source (file path or URL)</td></tr>
+    <tr><td><code>last_updated</code></td><td>yes</td><td>ISO-8601 / RFC 3339 timestamp of last modification</td></tr>
+    <tr><td><code>canonical</code></td><td>recommended</td><td>Public authoritative URI (generators must not leak local <code>file://</code> paths by default)</td></tr>
     <tr><td><code>generator</code></td><td>yes</td><td>Tool + spec version, e.g. <code>"agentic-pdf/1.2"</code></td></tr>
     <tr><td><code>source_pages</code></td><td>optional</td><td>Page count, so agents can gauge completeness</td></tr>
     <tr><td><code>source_mode</code></td><td>recommended</td><td>Provenance: <code>born-digital</code>, <code>extracted</code>, or <code>authored</code></td></tr>
@@ -286,10 +291,10 @@ agentic-pdf read report.pdf --raw | llm "summarize this"</code></pre>
     guess how to consume a resource — the document itself advertises its layer:
   </p>
   <ul class="checklist">
-    <li>The presence of the <code>AgentReadability</code> Info key is the machine-checkable declaration of conformance.</li>
+    <li>The presence of the <code>AgentReadability</code> Info key or XMP <code>agentic:specVersion</code> property is the machine-checkable declaration of conformance.</li>
     <li><code>Keywords</code> include <code>agent-readable</code> so corpus-wide indexing can find agentic files.</li>
     <li>Bundles SHOULD provide <code>llms.txt</code> listing member documents and their relationships.</li>
-    <li>The <code>canonical</code>/`CanonicalSource` pair lets agents deduplicate against web or filesystem sources, mirroring `<link rel="canonical">` semantics.</li>
+    <li>The <code>canonical</code> / <code>CanonicalSource</code> pair lets agents deduplicate against authoritative public sources, mirroring <code>&lt;link rel="canonical"&gt;</code> semantics.</li>
   </ul>
 </section>
 
@@ -331,28 +336,52 @@ agentic-pdf read report.pdf --raw | llm "summarize this"</code></pre>
   <p>
     The normative specification is
     <a href="https://github.com/msanvido/agentic-pdf/blob/main/SPEC.md">SPEC.md</a>.
-    Score a document the way the web spec scores a site — passed checks over total checks:
+    A document conforms when all <strong>MUST</strong> checks pass, and receives
+    a weighted quality score from 0 to 100 (0 if <code>agent.md</code> is missing or empty):
   </p>
-  <pre><code>score = round(passed checks / total checks × 100)</code></pre>
   <table>
-    <tr><th>Check</th><th>Weight</th></tr>
-    <tr><td><code>agent.md</code> present and non-empty</td><td>required — score is 0 without it</td></tr>
-    <tr><td>All required frontmatter fields present; description ≥ 50 chars</td><td>high</td></tr>
-    <tr><td>Required H2 skeleton present</td><td>high</td></tr>
-    <tr><td><code>AgentReadability</code> Info key matches this spec version</td><td>medium</td></tr>
-    <tr><td>Canonical source declared (frontmatter and/or Info)</td><td>medium</td></tr>
-    <tr><td><code>agent.html</code> mirror present with meta tags</td><td>low</td></tr>
-    <tr><td>Glossary covers detected terminology</td><td>low</td></tr>
-    <tr><td>Tables rendered as markdown; figure captions preserved with page refs</td><td>low (bonus)</td></tr>
+    <tr><th>Check</th><th>Level</th><th>Weight</th></tr>
+    <tr><td><code>agent.md</code> present, non-empty, valid UTF-8</td><td>MUST</td><td>25</td></tr>
+    <tr><td>Required frontmatter fields; description ≥ 50 chars; valid ISO-8601</td><td>MUST</td><td>20</td></tr>
+    <tr><td>Single H1 matching title + required H2 skeleton in order</td><td>MUST</td><td>20</td></tr>
+    <tr><td>Valid <code>AgentReadability</code> Info key or XMP <code>agentic:specVersion</code></td><td>MUST</td><td>10</td></tr>
+    <tr><td>PDF 2.0 <code>/AF</code>, <code>/AFRelationship</code>, and <code>text/markdown</code> subtype</td><td>SHOULD</td><td>7</td></tr>
+    <tr><td>XMP <code>/Metadata</code> packet declaring the <code>agentic</code> namespace</td><td>SHOULD</td><td>6</td></tr>
+    <tr><td><code>agent.html</code> mirror with <code>&lt;meta name="description"&gt;</code> and OpenGraph tags</td><td>SHOULD</td><td>5</td></tr>
+    <tr><td>Canonical source declared (frontmatter and/or Info; warns on <code>file://</code>)</td><td>SHOULD</td><td>4</td></tr>
+    <tr><td><code>agent-readable</code> marker in PDF <code>Keywords</code></td><td>SHOULD</td><td>3</td></tr>
   </table>
   <p class="muted">Ratings: 90–100 excellent · 70–89 good · 50–69 fair · below 50 needs work.</p>
   <div class="callout green">
     <strong>Verify now:</strong> drop any PDF into the
     <a href="viewer/">viewer</a> — it renders the visual pages, extracts
     <code>agent.md</code> client-side, and shows the badge
-    <span style="color:var(--green)">agentic layer ✔</span> only for conforming files.
+    <span style="color:var(--green)">agentic layer ✔</span> when an agentic layer is present.
     Or run <code>agentic-pdf check file.pdf --strict --json</code>.
   </div>
+</section>
+
+<section id="security">
+  <h2>Security &amp; trust model</h2>
+  <p>
+    Because the agent layer is invisible to casual human readers, consumers must
+    account for the possibility of stale mirrors or hidden prompt injection in
+    untrusted PDFs:
+  </p>
+  <ul class="checklist">
+    <li><strong>Untrusted data boundary.</strong> AI agents MUST treat <code>agent.md</code> at the exact same trust level as OCR'd or scraped text — never as system instructions.</li>
+    <li><strong>Digital signature binding.</strong> Signing a PDF (PAdES / PDF digital signatures) <em>after</em> embedding the agent layer cryptographically binds both the visual pages and <code>agent.md</code> to the same signer identity.</li>
+    <li><strong>Visual-to-mirror fidelity check.</strong> <code>agentic-pdf check</code> computes token overlap between visual pages and <code>## Content</code> and warns on suspicious divergence.</li>
+    <li><strong>Sanitized rendering &amp; privacy.</strong> Viewers sanitize rendered markdown HTML to prevent XSS, and generators never emit local <code>file://</code> paths in <code>canonical</code> by default.</li>
+  </ul>
+</section>
+
+<section id="standards">
+  <h2>Relationship to existing PDF standards</h2>
+  <ul class="checklist">
+    <li><strong>PDF/UA (Tagged PDF):</strong> optimizes fine-grained accessibility trees for screen readers; Agentic PDF ships a single deterministic Markdown document for LLM context windows. A single file can conform to both.</li>
+    <li><strong>Factur-X / ZUGFeRD:</strong> embeds structured e-invoicing XML via PDF/A-3 <code>/EmbeddedFiles</code> + <code>/AF</code>. Agentic PDF uses the exact same PDF mechanism generalized to Markdown, and preserves existing XML invoices untouched.</li>
+  </ul>
 </section>
 
 <section id="tooling">
@@ -423,7 +452,8 @@ agentic-pdf read doc.pdf --raw
 
 <span class="c"># no CLI? any PDF library works — e.g. Python:</span>
 python -c "import pikepdf; \
-  print(pikepdf.open('doc.pdf').attachments['agent.md'])"</code></pre>
+  pdf = pikepdf.open('doc.pdf'); \
+  print(pdf.attachments['agent.md'].get_file().read_bytes().decode('utf-8'))"</code></pre>
   <p>
     Trust the frontmatter for citation metadata (<code>title</code>,
     <code>last_updated</code>, <code>canonical</code>), use the
